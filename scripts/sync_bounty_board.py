@@ -15,6 +15,10 @@ Usage:
   python3 scripts/sync_bounty_board.py              # live GitHub sync
   python3 scripts/sync_bounty_board.py --offline    # regenerate from the ledger only
   python3 scripts/sync_bounty_board.py --check      # exit 1 if BOUNTIES.md is stale
+  python3 scripts/sync_bounty_board.py --check --base-ref origin/main
+      # also refuse a duplicate acceptance: a slot already accepted at the
+      # base ref whose contributor or accepted_at is rewritten (default
+      # base in --check mode: HEAD)
 
 Auth: `GITHUB_TOKEN` env var, otherwise the `gh` CLI token if available,
 otherwise unauthenticated public API requests.
@@ -89,6 +93,55 @@ def validate_ledger(ledger: dict) -> None:
             raise SystemExit(f"{sid}: status paid without tx_signature")
         if slot["status"] != "paid" and slot.get("tx_signature"):
             raise SystemExit(f"{sid}: tx_signature set but status is {slot['status']}")
+
+
+# Fields that identify an acceptance itself: who was accepted, and when.
+# Rewriting either on a slot that is already accepted means a second,
+# competing acceptance record — the PR #423 / PR #424 collision, where two
+# sessions recorded CC-03's acceptance in the same hour and one PR had to
+# be closed as a duplicate. Credit refinements stay allowed: PR #423
+# legitimately re-pointed PQ-01's pr_url (#376 -> #399) and rewrote its
+# note after PR #400 accepted it, without touching contributor or
+# accepted_at. Payouts (accepted -> paid) never touch these fields either.
+ACCEPTANCE_IDENTITY_FIELDS = ("contributor", "contributor_id", "accepted_at")
+ALREADY_ACCEPTED_STATUSES = ("accepted", "paid")
+
+
+def duplicate_acceptance_errors(base: dict, new: dict) -> list[str]:
+    """Errors for slots already accepted in `base` whose acceptance identity
+    is rewritten by `new`. An empty list means no duplicate acceptance."""
+    base_slots = {s["slot_id"]: s for s in base.get("slots", [])}
+    errors = []
+    for slot in new.get("slots", []):
+        old = base_slots.get(slot["slot_id"])
+        if old is None or old.get("status") not in ALREADY_ACCEPTED_STATUSES:
+            continue
+        changed = [f for f in ACCEPTANCE_IDENTITY_FIELDS if old.get(f) != slot.get(f)]
+        if changed:
+            errors.append(
+                f"{slot['slot_id']}: already accepted "
+                f"(contributor={old.get('contributor')!r}, accepted_at={old.get('accepted_at')!r}); "
+                f"this change rewrites {', '.join(changed)} — duplicate acceptance refused. "
+                "Refine note/pr_url/acceptance_comment_url instead, or revert the "
+                "earlier acceptance in its own change first."
+            )
+    return errors
+
+
+def load_ledger_at_ref(ref: str) -> dict | None:
+    """The ledger as committed at a git ref, or None if it cannot be read."""
+    rel = LEDGER.relative_to(ROOT).as_posix()
+    try:
+        out = subprocess.run(["git", "show", f"{ref}:{rel}"], cwd=ROOT,
+                             capture_output=True, text=True, timeout=30)
+    except Exception:  # noqa: BLE001
+        return None
+    if out.returncode != 0:
+        return None
+    try:
+        return json.loads(out.stdout)
+    except json.JSONDecodeError:
+        return None
 
 
 def github_token() -> str | None:
@@ -376,6 +429,7 @@ def main(argv=None) -> int:
     ap.add_argument("--offline", action="store_true", help="do not call GitHub; regenerate from the ledger as stored")
     ap.add_argument("--repo", default=os.environ.get("GITHUB_REPOSITORY") or None, help="owner/name (default: ledger repo)")
     ap.add_argument("--check", action="store_true", help="offline check: exit 1 if BOUNTIES.md, the site copy or a public page is stale")
+    ap.add_argument("--base-ref", default=None, help="git ref holding the base ledger for the duplicate-acceptance guard in --check mode (default: HEAD)")
     ap.add_argument("--json", action="store_true", help="print totals as JSON")
     args = ap.parse_args(argv)
 
@@ -391,6 +445,19 @@ def main(argv=None) -> int:
     board_text = render_board(ledger)
 
     if args.check:
+        base_ref = args.base_ref or "HEAD"
+        base_ledger = load_ledger_at_ref(base_ref)
+        if base_ledger is None:
+            if args.base_ref:
+                print(f"duplicate-acceptance guard: no ledger readable at {base_ref}", file=sys.stderr)
+                return 1
+            print("duplicate-acceptance guard: skipped (no base ledger at HEAD)", file=sys.stderr)
+        else:
+            dup_errors = duplicate_acceptance_errors(base_ledger, ledger)
+            if dup_errors:
+                for err in dup_errors:
+                    print("duplicate acceptance: " + err)
+                return 1
         stale = []
         if not BOARD.exists() or BOARD.read_text(encoding="utf-8") != board_text:
             stale.append("BOUNTIES.md")
